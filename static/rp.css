@@ -248,13 +248,13 @@ body.pure-view #pure-exit-btn { display: inline-flex; }
   position: fixed;
   inset: 0;
   z-index: 38;
-  background: rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(2px);
+  background: rgba(0, 0, 0, 0.46);
   opacity: 0;
   visibility: hidden;
-  transition: opacity 0.22s ease, visibility 0.22s ease;
+  pointer-events: none;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
 }
-body.sidebar-open #sidebar-backdrop { opacity: 1; visibility: visible; }
+body.sidebar-open #sidebar-backdrop { opacity: 1; visibility: visible; pointer-events: auto; }
 
 #sidebar {
   width: var(--sidebar-w);
@@ -1420,11 +1420,15 @@ body.has-wallpaper .composer-box {
     top: 0;
     left: 0;
     bottom: 0;
-    transform: translateX(-104%);
+    transform: translate3d(-104%, 0, 0);
     margin-left: 0 !important;
     box-shadow: var(--md-shadow-lg);
+    background: var(--md-surface-container-low);
   }
-  body.sidebar-open #sidebar { transform: translateX(0); }
+  body.has-wallpaper #sidebar {
+    background: rgba(var(--md-chrome-rgb), 0.94);
+  }
+  body.sidebar-open #sidebar { transform: none; }
 
   #top-bar { padding: calc(6px + var(--safe-top)) 10px 6px; gap: 6px; }
   .top-status-pill { display: none; }
