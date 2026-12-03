@@ -15,6 +15,7 @@ try:
 except ImportError:
     PtyProcess = None
 import cache_shield
+import card_workspace
 import context_compactor
 import quota_monitor
 
@@ -702,9 +703,12 @@ async def handle_rp_bootstrap(request: web.Request) -> web.Response:
     save_rp_store(store)
     active = next((s for s in store["sessions"] if s["id"] == store["active_session_id"]), store["sessions"][0])
     workspace = request.app["workspace"]
+    ws_info = card_workspace.inspect_workspace(workspace)
     return web.json_response(
         {
             "workspace": workspace,
+            "workspace_info": ws_info,
+            "workspaces_root": str(card_workspace.DEFAULT_WORKSPACES_ROOT.resolve()),
             "agy_available": bool(find_agy_executable()),
             "terminal_available": bool(PtyProcess is not None),
             "active_session_id": active["id"],
@@ -998,6 +1002,14 @@ async def handle_rp_chat_stream(request: web.Request) -> web.StreamResponse:
                 character_name=store.get("character_name", DEFAULT_CHARACTER_NAME),
             )
             used_compact_ctx = rel_p or fname
+    elif sess.get("pending_opening_sync") and not sess.get("conversation_id"):
+        # 刚导入角色卡/AI建人设且已展示开场白：首轮自动引导模型读取工作区设定并承接开场白
+        opening_txt = str(sess.get("opening_message") or "").strip()
+        effective_prompt = (
+            "【系统初始化】请先阅读当前工作区中的 `交接.md`、`规则.md`、`设定/` 与 `状态.md` 完成角色读档。\n"
+            + (f"以下是你刚才已经说过的第一幕开场白：\n<OPENING>\n{opening_txt}\n</OPENING>\n" if opening_txt else "")
+            + f"请完全代入角色，直接承接下方「{store.get('user_name', DEFAULT_USER_NAME)}」的回应继续剧情，不要复述读档过程：\n\n{message}"
+        )
 
     # 缓存护盾：日常纯 RP 启用单轮零写工具模式（防止随手改文件导致 2~3 倍上下文重发），
     # 遇到新会话首轮、压缩续接、读档、归档、记住：等指令时自动智能放行文件工具。
@@ -1169,6 +1181,8 @@ async def handle_rp_chat_stream(request: web.Request) -> web.StreamResponse:
             sess["conversation_id"] = conv_id
         if used_compact_ctx and final_text:
             sess.pop("pending_compact_context", None)
+        if sess.get("pending_opening_sync") and final_text:
+            sess.pop("pending_opening_sync", None)
         if final_text:
             saved_assistant = {
                 "id": f"msg_{uuid.uuid4().hex[:10]}",
@@ -2371,6 +2385,473 @@ async def _stop_background_tasks(app: web.Application) -> None:
             pass
 
 
+# ==============================================================================
+# 多工作区管理、酒馆角色卡导入与 AI 人设向导 API
+# ==============================================================================
+
+
+def _switch_active_workspace(app: web.Application, target_dir: str, *, create_opening_session: dict | None = None) -> dict:
+    """切换当前工作区，同步角色/玩家名称，并按需为新导入/新建人设创建带开场白的会话。"""
+    resolved = str(Path(target_dir).resolve())
+    app["workspace"] = resolved
+    card_workspace.register_workspace(resolved, set_active=True)
+    ws_info = card_workspace.inspect_workspace(resolved)
+
+    store = load_rp_store()
+    if ws_info.get("character_name"):
+        store["character_name"] = ws_info["character_name"][:30]
+    if ws_info.get("user_name"):
+        store["user_name"] = ws_info["user_name"][:30]
+
+    if create_opening_session:
+        title = str(create_opening_session.get("title") or ws_info.get("character_name") or "新角色对话")[:60]
+        sess = _new_session_dict(title)
+        sess["workspace"] = resolved
+        opening = str(create_opening_session.get("first_mes") or "").strip()
+        if opening:
+            sess["messages"].append(
+                {
+                    "id": f"msg_{uuid.uuid4().hex[:10]}",
+                    "role": "assistant",
+                    "content": opening,
+                    "created_at": int(time.time()),
+                }
+            )
+            sess["opening_message"] = opening
+            sess["pending_opening_sync"] = True
+        store["sessions"].insert(0, sess)
+        store["active_session_id"] = sess["id"]
+    else:
+        # 优先切到该工作区最近一次会话，若没有则新建一个干净会话归属此工作区
+        norm = resolved.lower() if os.name == "nt" else resolved
+        matched = next(
+            (
+                s
+                for s in store["sessions"]
+                if (str(s.get("workspace") or "").lower() if os.name == "nt" else str(s.get("workspace") or "")) == norm
+            ),
+            None,
+        )
+        if matched:
+            store["active_session_id"] = matched["id"]
+        else:
+            title = ws_info.get("character_name") or ws_info.get("name") or "新会话"
+            sess = _new_session_dict(title)
+            sess["workspace"] = resolved
+            if ws_info.get("first_mes"):
+                sess["messages"].append(
+                    {
+                        "id": f"msg_{uuid.uuid4().hex[:10]}",
+                        "role": "assistant",
+                        "content": ws_info["first_mes"],
+                        "created_at": int(time.time()),
+                    }
+                )
+                sess["opening_message"] = ws_info["first_mes"]
+                sess["pending_opening_sync"] = True
+            store["sessions"].insert(0, sess)
+            store["active_session_id"] = sess["id"]
+
+    save_rp_store(store)
+    active = next((s for s in store["sessions"] if s["id"] == store["active_session_id"]), store["sessions"][0])
+    return {
+        "workspace": resolved,
+        "workspace_info": ws_info,
+        "character_name": store["character_name"],
+        "user_name": store["user_name"],
+        "active_session_id": active["id"],
+        "active_session": active,
+        "sessions": [_session_summary(s) for s in store["sessions"]],
+        "status_info": _summarize_status_md(resolved),
+    }
+
+
+async def handle_rp_workspaces_list(request: web.Request) -> web.Response:
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    cur = request.app["workspace"]
+    items = card_workspace.list_all_workspaces(cur)
+    return web.json_response(
+        {
+            "ok": True,
+            "current_workspace": cur,
+            "current_info": card_workspace.inspect_workspace(cur),
+            "workspaces_root": str(card_workspace.DEFAULT_WORKSPACES_ROOT.resolve()),
+            "items": items,
+        }
+    )
+
+
+async def handle_rp_workspaces_browse(request: web.Request) -> web.Response:
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    path_q = request.query.get("path", "").strip()
+    data = card_workspace.browse_filesystem(path_q)
+    return web.json_response({"ok": True, **data})
+
+
+async def handle_rp_workspaces_select(request: web.Request) -> web.Response:
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "请求体必须为有效 JSON"}, status=400)
+    raw_path = str(body.get("path") or "").strip() if isinstance(body, dict) else ""
+    create_if_missing = bool(body.get("create_if_missing", False)) if isinstance(body, dict) else False
+    if not raw_path:
+        return web.json_response({"error": "请提供目标工作区路径"}, status=400)
+    target = Path(raw_path).expanduser().resolve()
+    if not target.exists():
+        if create_if_missing:
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            return web.json_response({"error": f"目录不存在：{target}"}, status=404)
+    if not target.is_dir():
+        return web.json_response({"error": "所选路径不是文件夹"}, status=400)
+
+    switched = _switch_active_workspace(request.app, str(target))
+    return web.json_response(
+        {
+            "ok": True,
+            **switched,
+            "workspaces": card_workspace.list_all_workspaces(str(target)),
+        }
+    )
+
+
+async def handle_rp_workspaces_create(request: web.Request) -> web.Response:
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "请求体必须为有效 JSON"}, status=400)
+    folder_name = str(body.get("folder_name") or "").strip() if isinstance(body, dict) else ""
+    parent_dir = str(body.get("parent_dir") or "").strip() if isinstance(body, dict) else ""
+    if not folder_name:
+        return web.json_response({"error": "请输入新建文件夹名称"}, status=400)
+    parent = Path(parent_dir).expanduser().resolve() if parent_dir else card_workspace.DEFAULT_WORKSPACES_ROOT.resolve()
+    new_dir = card_workspace._unique_subdir(parent, folder_name)
+    new_dir.mkdir(parents=True, exist_ok=True)
+    switched = _switch_active_workspace(request.app, str(new_dir))
+    return web.json_response(
+        {
+            "ok": True,
+            **switched,
+            "workspaces": card_workspace.list_all_workspaces(str(new_dir)),
+        }
+    )
+
+
+async def handle_rp_workspace_avatar(request: web.Request) -> web.StreamResponse:
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    path_q = request.query.get("path", "").strip() or request.app["workspace"]
+    target = Path(path_q).resolve() / card_workspace.AVATAR_FILENAME
+    if not target.is_file():
+        return web.Response(status=404, text="No avatar")
+    return web.FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
+
+
+async def handle_rp_workspace_avatar_to_wallpaper(request: web.Request) -> web.Response:
+    """将当前工作区的角色卡封面图一键加入壁纸库并设为当前弥散壁纸。"""
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+    cur_ws = Path(request.app["workspace"]).resolve()
+    avatar = cur_ws / card_workspace.AVATAR_FILENAME
+    if not avatar.is_file():
+        return web.json_response({"error": "当前工作区没有角色立绘封面"}, status=404)
+    WALLPAPERS_DIR.mkdir(parents=True, exist_ok=True)
+    wp_id = f"wp_{uuid.uuid4().hex[:10]}"
+    dst_name = f"{wp_id}.png"
+    shutil.copy2(avatar, WALLPAPERS_DIR / dst_name)
+    ws_info = card_workspace.inspect_workspace(str(cur_ws))
+    name = f"{ws_info.get('character_name') or cur_ws.name} · 封面"[:MAX_NAME_LEN]
+    meta = load_wallpaper_meta()
+    item = {"id": wp_id, "name": name, "filename": dst_name, "created_at": int(time.time())}
+    meta["items"].insert(0, item)
+    meta["active_id"] = wp_id
+    save_wallpaper_meta(meta)
+    return web.json_response({"ok": True, "item": item, "state": format_meta_response(meta)})
+
+
+async def handle_rp_card_import(request: web.Request) -> web.Response:
+    """导入 SillyTavern 酒馆角色卡（PNG / JSON / CharX），自动独立建文件夹收纳并切换。"""
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+
+    file_bytes = None
+    orig_filename = ""
+    parent_dir = ""
+    folder_name = ""
+    user_name = load_rp_store().get("user_name", DEFAULT_USER_NAME)
+    set_as_wallpaper = True
+
+    ctype = (request.headers.get("Content-Type") or "").lower()
+    if "multipart/form-data" in ctype:
+        try:
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "file":
+                    orig_filename = part.filename or ""
+                    chunks = []
+                    total = 0
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UPLOAD_BYTES:
+                            return web.json_response({"error": "角色卡体积不能超过 30 MB"}, status=413)
+                        chunks.append(chunk)
+                    file_bytes = b"".join(chunks)
+                elif part.name == "parent_dir":
+                    parent_dir = (await part.text()).strip()
+                elif part.name == "folder_name":
+                    folder_name = (await part.text()).strip()
+                elif part.name == "user_name":
+                    v = (await part.text()).strip()
+                    if v:
+                        user_name = v
+                elif part.name == "set_as_wallpaper":
+                    v = (await part.text()).strip().lower()
+                    set_as_wallpaper = v not in {"0", "false", "no"}
+        except Exception as exc:
+            return web.json_response({"error": f"读取上传文件失败：{exc}"}, status=400)
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请通过 multipart 上传文件或提供 JSON local_path"}, status=400)
+        local_path = str(body.get("local_path") or "").strip() if isinstance(body, dict) else ""
+        if not local_path or not os.path.isfile(local_path):
+            return web.json_response({"error": f"本机文件不存在：{local_path}"}, status=404)
+        lp = Path(local_path)
+        file_bytes = lp.read_bytes()
+        orig_filename = lp.name
+        parent_dir = str(body.get("parent_dir") or "").strip()
+        folder_name = str(body.get("folder_name") or "").strip()
+        if body.get("user_name"):
+            user_name = str(body["user_name"]).strip()
+        set_as_wallpaper = bool(body.get("set_as_wallpaper", True))
+
+    if not file_bytes:
+        return web.json_response({"error": "未收到有效的角色卡文件内容"}, status=400)
+
+    parsed = card_workspace.parse_tavern_card(file_bytes, orig_filename)
+    if not parsed.get("ok"):
+        return web.json_response(
+            {
+                "ok": False,
+                "has_card_data": False,
+                "is_image_only": bool(parsed.get("is_image_only")),
+                "error": parsed.get("error") or "无法识别为酒馆角色卡",
+            },
+            status=422,
+        )
+
+    res = card_workspace.materialize_card_workspace(
+        card=parsed["card"],
+        avatar_bytes=parsed.get("avatar_bytes"),
+        parent_dir=parent_dir or None,
+        folder_name=folder_name or None,
+        user_name=user_name,
+    )
+
+    switched = _switch_active_workspace(
+        request.app,
+        res["workspace"],
+        create_opening_session={
+            "title": res["character_name"],
+            "first_mes": res.get("first_mes", ""),
+        },
+    )
+
+    # 若勾选同步设为弥散壁纸且卡片带立绘，自动加入壁纸库
+    wp_state = None
+    if set_as_wallpaper and res.get("has_avatar"):
+        try:
+            avatar_p = Path(res["workspace"]) / card_workspace.AVATAR_FILENAME
+            if avatar_p.is_file():
+                WALLPAPERS_DIR.mkdir(parents=True, exist_ok=True)
+                wp_id = f"wp_{uuid.uuid4().hex[:10]}"
+                dst_name = f"{wp_id}.png"
+                shutil.copy2(avatar_p, WALLPAPERS_DIR / dst_name)
+                meta = load_wallpaper_meta()
+                meta["items"].insert(0, {"id": wp_id, "name": f"{res['character_name']} · 角色卡"[:MAX_NAME_LEN], "filename": dst_name, "created_at": int(time.time())})
+                meta["active_id"] = wp_id
+                save_wallpaper_meta(meta)
+                wp_state = format_meta_response(meta)
+        except Exception:
+            pass
+
+    return web.json_response(
+        {
+            "ok": True,
+            "card_result": {
+                "character_name": res["character_name"],
+                "lorebook_count": res["lorebook_count"],
+                "has_avatar": res["has_avatar"],
+                "has_first_mes": bool(res.get("first_mes")),
+            },
+            "wallpaper_state": wp_state,
+            "workspaces": card_workspace.list_all_workspaces(res["workspace"]),
+            **switched,
+        }
+    )
+
+
+async def handle_rp_persona_generate(request: web.Request) -> web.Response:
+    """根据用户需求通过 AI 向导或通用模板，在指定/新建工作区一键创建全套人设与交接档案。"""
+    if not check_auth(request, request.app["auth_b64"]):
+        return unauthorized_response()
+
+    requirement = ""
+    character_name = ""
+    user_name = load_rp_store().get("user_name", DEFAULT_USER_NAME)
+    style_pref = ""
+    mode = "ai"
+    target_dir = ""
+    create_new_folder = False
+    folder_name = ""
+    avatar_bytes = None
+    set_as_wallpaper = True
+
+    ctype = (request.headers.get("Content-Type") or "").lower()
+    if "multipart/form-data" in ctype:
+        try:
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "avatar":
+                    chunks = []
+                    total = 0
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UPLOAD_BYTES:
+                            return web.json_response({"error": "封面图不能超过 30 MB"}, status=413)
+                        chunks.append(chunk)
+                    avatar_bytes = b"".join(chunks) or None
+                elif part.name == "requirement":
+                    requirement = (await part.text()).strip()
+                elif part.name == "character_name":
+                    character_name = (await part.text()).strip()
+                elif part.name == "user_name":
+                    v = (await part.text()).strip()
+                    if v:
+                        user_name = v
+                elif part.name == "style_pref":
+                    style_pref = (await part.text()).strip()
+                elif part.name == "mode":
+                    mode = (await part.text()).strip().lower() or "ai"
+                elif part.name == "target_dir":
+                    target_dir = (await part.text()).strip()
+                elif part.name == "folder_name":
+                    folder_name = (await part.text()).strip()
+                elif part.name == "create_new_folder":
+                    create_new_folder = (await part.text()).strip().lower() in {"1", "true", "yes"}
+                elif part.name == "set_as_wallpaper":
+                    set_as_wallpaper = (await part.text()).strip().lower() not in {"0", "false", "no"}
+        except Exception as exc:
+            return web.json_response({"error": f"解析表单失败：{exc}"}, status=400)
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体必须为有效 JSON"}, status=400)
+        requirement = str(body.get("requirement") or "").strip()
+        character_name = str(body.get("character_name") or "").strip()
+        if body.get("user_name"):
+            user_name = str(body["user_name"]).strip()
+        style_pref = str(body.get("style_pref") or "").strip()
+        mode = str(body.get("mode") or "ai").strip().lower()
+        target_dir = str(body.get("target_dir") or "").strip()
+        folder_name = str(body.get("folder_name") or "").strip()
+        create_new_folder = bool(body.get("create_new_folder", False))
+        set_as_wallpaper = bool(body.get("set_as_wallpaper", True))
+
+    if create_new_folder or folder_name:
+        parent = Path(target_dir).expanduser().resolve() if target_dir else card_workspace.DEFAULT_WORKSPACES_ROOT.resolve()
+        ws_dir = str(card_workspace._unique_subdir(parent, folder_name or character_name or "new_persona"))
+    else:
+        ws_dir = str(Path(target_dir).expanduser().resolve()) if target_dir else request.app["workspace"]
+
+    try:
+        if mode == "template":
+            res = card_workspace.init_template_workspace(
+                workspace_dir=ws_dir,
+                character_name=character_name or "角色",
+                user_name=user_name,
+                premise=requirement,
+                avatar_bytes=avatar_bytes,
+            )
+        else:
+            res = await card_workspace.generate_persona_workspace_with_ai(
+                agy_exe=find_agy_executable(),
+                workspace_dir=ws_dir,
+                requirement=requirement,
+                character_name=character_name,
+                user_name=user_name,
+                style_pref=style_pref,
+                model_id=load_rp_store().get("selected_model", ""),
+                avatar_bytes=avatar_bytes,
+            )
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except Exception as exc:
+        return web.json_response({"error": f"生成人设失败：{exc}"}, status=500)
+
+    switched = _switch_active_workspace(
+        request.app,
+        res["workspace"],
+        create_opening_session={
+            "title": res["character_name"],
+            "first_mes": res.get("first_mes", ""),
+        },
+    )
+
+    wp_state = None
+    if set_as_wallpaper and res.get("has_avatar"):
+        try:
+            avatar_p = Path(res["workspace"]) / card_workspace.AVATAR_FILENAME
+            if avatar_p.is_file():
+                WALLPAPERS_DIR.mkdir(parents=True, exist_ok=True)
+                wp_id = f"wp_{uuid.uuid4().hex[:10]}"
+                dst_name = f"{wp_id}.png"
+                shutil.copy2(avatar_p, WALLPAPERS_DIR / dst_name)
+                meta = load_wallpaper_meta()
+                meta["items"].insert(0, {"id": wp_id, "name": f"{res['character_name']} · 封面"[:MAX_NAME_LEN], "filename": dst_name, "created_at": int(time.time())})
+                meta["active_id"] = wp_id
+                save_wallpaper_meta(meta)
+                wp_state = format_meta_response(meta)
+        except Exception:
+            pass
+
+    return web.json_response(
+        {
+            "ok": True,
+            "persona_result": {
+                "character_name": res["character_name"],
+                "tagline": res.get("tagline", ""),
+                "has_avatar": bool(res.get("has_avatar")),
+                "has_first_mes": bool(res.get("first_mes")),
+            },
+            "wallpaper_state": wp_state,
+            "workspaces": card_workspace.list_all_workspaces(res["workspace"]),
+            **switched,
+        }
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
@@ -2384,7 +2865,9 @@ def main():
 
     app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
     app["auth_b64"] = auth_b64
-    app["workspace"] = args.workspace if os.path.isdir(args.workspace) else os.getcwd()
+    init_ws = args.workspace if os.path.isdir(args.workspace) else os.getcwd()
+    app["workspace"] = str(Path(init_ws).resolve())
+    card_workspace.register_workspace(app["workspace"], set_active=True)
     app["active_rp_procs"] = {}
     app.on_startup.append(_start_background_tasks)
     app.on_cleanup.append(_stop_background_tasks)
@@ -2435,6 +2918,16 @@ def main():
     app.router.add_get("/api/rp/cache/status", handle_rp_cache_status)
     app.router.add_put("/api/rp/cache/settings", handle_rp_cache_settings)
     app.router.add_post("/api/rp/cache/keepalive", handle_rp_cache_keepalive)
+
+    # 多工作区管理、酒馆角色卡导入与 AI 人设向导 API
+    app.router.add_get("/api/rp/workspaces", handle_rp_workspaces_list)
+    app.router.add_get("/api/rp/workspaces/browse", handle_rp_workspaces_browse)
+    app.router.add_post("/api/rp/workspaces/select", handle_rp_workspaces_select)
+    app.router.add_post("/api/rp/workspaces/create", handle_rp_workspaces_create)
+    app.router.add_get("/api/rp/workspaces/avatar", handle_rp_workspace_avatar)
+    app.router.add_post("/api/rp/workspaces/avatar/to_wallpaper", handle_rp_workspace_avatar_to_wallpaper)
+    app.router.add_post("/api/rp/cards/import", handle_rp_card_import)
+    app.router.add_post("/api/rp/persona/generate", handle_rp_persona_generate)
     app.router.add_get("/api/rp/docs", handle_rp_list_docs)
     app.router.add_get("/api/rp/doc", handle_rp_get_doc)
     app.router.add_put("/api/rp/doc", handle_rp_save_doc)

@@ -14,6 +14,9 @@ rp_ooc_chat.json
 rp_ooc_chat.json.tmp
 rp_cache_shield.json
 rp_cache_shield.json.tmp
+rp_workspaces.json
+rp_workspaces.json.tmp
+workspaces/
 wallpapers/
 *.log
 
