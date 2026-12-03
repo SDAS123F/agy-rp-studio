@@ -1,0 +1,1476 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Antigravity 手机终端</title>
+  <link rel="stylesheet" href="/static/xterm.css" />
+  <style>
+    :root {
+      --bg-dim: 0.58;
+      --ambient-pos-y: 50%;
+      --ambient-blur: 28px;
+      --ambient-feather: 8%;
+      --ambient-scale: 1;
+      --ambient-tx: 0px;
+      --ambient-ty: 0px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d1117; color: #e6edf3;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    /* 固定全屏背景层：使用 100lvh 避免手机软键盘弹出时挤压背景图比例 */
+    #bg-layer {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100vw;
+      height: 100vh;
+      height: 100lvh;
+      z-index: 0;
+      pointer-events: none;
+      overflow: hidden;
+      background: #0d1117;
+    }
+    #bg-blur {
+      position: absolute;
+      top: -50px;
+      left: -50px;
+      width: calc(100% + 100px);
+      height: calc(100% + 100px);
+      object-fit: cover;
+      object-position: center center;
+      transform: scale(1.12);
+      transform-origin: center;
+      filter: blur(22px) brightness(0.65);
+      will-change: filter, transform;
+      display: none;
+    }
+    #bg-fg-wrap {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #bg-img {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center center;
+      user-select: none;
+      -webkit-user-drag: none;
+      display: none;
+    }
+    #bg-scrim {
+      position: absolute;
+      inset: 0;
+      background: rgba(13, 17, 23, var(--bg-dim, 0.58));
+      transition: background 0.18s ease;
+      will-change: background;
+    }
+
+    /* 横屏壁纸弥散自适应模式（参考酒馆 Ambient Wallpaper） */
+    body.mode-ambient #bg-blur {
+      filter: blur(var(--ambient-blur, 28px)) brightness(0.78);
+    }
+    body.mode-ambient #bg-fg-wrap {
+      inset: auto;
+      left: 0;
+      width: 100%;
+      height: auto;
+      top: var(--ambient-pos-y, 50%);
+      transform: translate(var(--ambient-tx, 0px), calc(-50% + var(--ambient-ty, 0px))) scale(var(--ambient-scale, 1));
+      transform-origin: center center;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      transition: top 0.15s ease-out, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+      will-change: top, transform;
+    }
+    body.mode-ambient #bg-fg-wrap.ambient-interactive {
+      transition: none !important;
+    }
+    body.mode-ambient #bg-img {
+      width: 100%;
+      height: auto;
+      max-height: 100vh;
+      max-height: 100lvh;
+      object-fit: contain;
+      -webkit-mask-image: linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0%,
+        rgba(0, 0, 0, 1) var(--ambient-feather, 8%),
+        rgba(0, 0, 0, 1) calc(100% - var(--ambient-feather, 8%)),
+        rgba(0, 0, 0, 0) 100%
+      );
+      mask-image: linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0%,
+        rgba(0, 0, 0, 1) var(--ambient-feather, 8%),
+        rgba(0, 0, 0, 1) calc(100% - var(--ambient-feather, 8%)),
+        rgba(0, 0, 0, 0) 100%
+      );
+      transition: -webkit-mask-image 0.2s ease, mask-image 0.2s ease;
+    }
+    body.mode-ambient #bg-img.ambient-no-feather {
+      -webkit-mask-image: none !important;
+      mask-image: none !important;
+    }
+
+    /* 双指缩放 / Alt 拖拽透视模式：弱化终端与暗遮罩，清晰查看壁纸细节 */
+    body.ambient-inspecting #app-shell {
+      opacity: 0.16 !important;
+      pointer-events: none !important;
+    }
+    body.ambient-inspecting #bg-scrim {
+      background: rgba(13, 17, 23, 0.08) !important;
+    }
+    body.ambient-alt-active {
+      cursor: grab !important;
+    }
+    body.ambient-alt-active.ambient-dragging {
+      cursor: grabbing !important;
+    }
+
+    /* 悬浮毛玻璃缩放 HUD 胶囊 */
+    #ambient-zoom-hud {
+      position: fixed;
+      bottom: 108px;
+      left: 50%;
+      transform: translateX(-50%) translateY(18px);
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(18, 22, 31, 0.82);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      color: #e6edf3;
+      font-size: 12px;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.22s ease, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0.22s;
+      user-select: none;
+    }
+    #ambient-zoom-hud.visible {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: translateX(-50%) translateY(0);
+    }
+    .ambient-hud-badge {
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: #58a6ff;
+      min-width: 38px;
+      font-size: 13px;
+    }
+    .ambient-hud-tip {
+      color: #c9d1d9;
+      opacity: 0.88;
+    }
+    .ambient-hud-btn {
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      color: #fff;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .ambient-hud-btn:active {
+      background: #1f6feb;
+      border-color: #388bfd;
+    }
+
+    /* 前景主布局 */
+    #app-shell {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      transition: opacity 0.2s ease;
+    }
+    #terminal-wrap {
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+      padding: 4px;
+      background: transparent;
+    }
+    #terminal { width: 100%; height: 100%; background: transparent; }
+    .xterm, .xterm-viewport, .xterm-screen {
+      background-color: transparent !important;
+    }
+
+    #input-bar {
+      display: flex;
+      gap: 6px;
+      padding: 6px 8px;
+      background: rgba(22, 27, 34, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border-top: 1px solid rgba(48, 54, 61, 0.85);
+      flex-shrink: 0;
+    }
+    #cmd-input {
+      flex: 1; min-width: 0;
+      background: rgba(13, 17, 23, 0.82); color: #e6edf3;
+      border: 1px solid #30363d; border-radius: 6px;
+      padding: 8px 10px; font-size: 15px; outline: none;
+    }
+    #cmd-input:focus { border-color: #58a6ff; }
+    .send-btn {
+      background: #238636; color: #ffffff; border: none;
+      border-radius: 6px; padding: 8px 14px; font-size: 14px;
+      font-weight: 600; white-space: nowrap; cursor: pointer;
+    }
+    .send-btn:active { background: #2ea043; }
+
+    #toolbar {
+      display: flex;
+      gap: 6px;
+      padding: 6px 8px;
+      background: rgba(22, 27, 34, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border-top: 1px solid rgba(48, 54, 61, 0.85);
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      flex-shrink: 0;
+    }
+    .key-btn {
+      background: rgba(33, 38, 45, 0.9); color: #e6edf3; border: 1px solid #30363d;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px;
+      white-space: nowrap; user-select: none; cursor: pointer;
+    }
+    .key-btn:active { background: #388bfd; border-color: #58a6ff; }
+    .wp-trigger-btn {
+      background: rgba(31, 111, 235, 0.25);
+      border-color: #388bfd;
+      color: #79c0ff;
+      font-weight: 600;
+    }
+
+    /* 壁纸库抽屉弹窗 */
+    #wp-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.65);
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    #wp-modal.open { display: flex; }
+    #wp-sheet {
+      width: 100%;
+      max-width: 640px;
+      max-height: 86vh;
+      background: #161b22;
+      border-top-left-radius: 16px;
+      border-top-right-radius: 16px;
+      border: 1px solid #30363d;
+      border-bottom: none;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .wp-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-bottom: 1px solid #30363d;
+      flex-shrink: 0;
+    }
+    .wp-title { font-size: 16px; font-weight: 600; }
+    .wp-close-btn {
+      background: transparent; color: #8b949e; border: none;
+      font-size: 20px; padding: 2px 8px; cursor: pointer;
+    }
+    .wp-body {
+      padding: 12px 14px 20px;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .wp-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-primary {
+      background: #1f6feb; color: #fff; border: none;
+      border-radius: 8px; padding: 8px 14px; font-size: 14px; font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary:active { background: #388bfd; }
+    .btn-secondary {
+      background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+      border-radius: 8px; padding: 8px 12px; font-size: 14px;
+      cursor: pointer;
+    }
+    .btn-danger {
+      background: rgba(218, 54, 51, 0.18); color: #ff7b72;
+      border: 1px solid rgba(248, 81, 73, 0.5);
+    }
+    .btn-danger.confirming {
+      background: #da3633; color: #ffffff; border-color: #f85149;
+    }
+
+    /* 上传前命名确认条 */
+    #wp-upload-bar {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      background: #0d1117;
+      border: 1px solid #388bfd;
+      border-radius: 10px;
+    }
+    #wp-upload-bar.visible { display: flex; }
+    .wp-upload-row {
+      display: flex; gap: 6px; align-items: center;
+    }
+    .wp-text-input {
+      flex: 1; min-width: 0;
+      background: #161b22; color: #e6edf3;
+      border: 1px solid #30363d; border-radius: 6px;
+      padding: 7px 10px; font-size: 14px; outline: none;
+    }
+    .wp-text-input:focus { border-color: #58a6ff; }
+
+    /* 显示设置区 */
+    .wp-settings-box {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .wp-setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .wp-label { font-size: 13px; color: #8b949e; white-space: nowrap; }
+    .wp-mode-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    .wp-mode-btn {
+      background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+      border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    }
+    .wp-mode-btn.active {
+      background: #1f6feb; color: #ffffff; border-color: #388bfd;
+    }
+    .wp-slider-wrap {
+      flex: 1; display: flex; align-items: center; gap: 8px; min-width: 160px;
+    }
+    .wp-slider { flex: 1; accent-color: #58a6ff; }
+    .wp-slider-val { font-size: 12px; color: #e6edf3; width: 42px; text-align: right; }
+    #ambient-settings-panel {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 8px;
+      border-top: 1px solid #21262d;
+    }
+    #ambient-settings-panel.visible { display: flex; }
+    .wp-preset-group {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      width: 100%;
+    }
+    .wp-preset-btn {
+      background: #161b22;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .wp-preset-btn:active {
+      background: #1f6feb;
+      color: #fff;
+      border-color: #388bfd;
+    }
+    .wp-ambient-tip {
+      font-size: 12px;
+      line-height: 1.5;
+      color: #8b949e;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px dashed #30363d;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .wp-ambient-footer {
+      display: flex;
+      justify-content: flex-end;
+    }
+    .wp-mini-btn {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* 状态提示 */
+    #wp-status {
+      font-size: 12px;
+      color: #79c0ff;
+      min-height: 16px;
+    }
+    #wp-status.error { color: #ff7b72; }
+
+    /* 壁纸网格 */
+    #wp-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .wp-empty {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 26px 12px;
+      color: #8b949e;
+      font-size: 13px;
+      border: 1px dashed #30363d;
+      border-radius: 10px;
+    }
+    .wp-card {
+      background: #0d1117;
+      border: 2px solid #30363d;
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .wp-card.active { border-color: #388bfd; }
+    .wp-thumb-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      background: #161b22;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .wp-thumb {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .wp-badge {
+      position: absolute;
+      top: 6px; right: 6px;
+      background: #1f6feb; color: #fff;
+      font-size: 11px; font-weight: 600;
+      padding: 2px 7px; border-radius: 999px;
+    }
+    .wp-card-body {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wp-card-name {
+      font-size: 13px;
+      color: #e6edf3;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wp-card-actions {
+      display: flex;
+      gap: 6px;
+    }
+    .wp-card-actions button {
+      flex: 1;
+      padding: 5px 6px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+    .wp-rename-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wp-rename-box input {
+      width: 100%;
+      background: #161b22; color: #e6edf3;
+      border: 1px solid #388bfd; border-radius: 6px;
+      padding: 5px 8px; font-size: 13px; outline: none;
+    }
+    .wp-rename-btns { display: flex; gap: 6px; }
+    .wp-rename-btns button {
+      flex: 1; padding: 4px 6px; font-size: 12px; border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div id="bg-layer">
+    <img id="bg-blur" alt="" />
+    <div id="bg-fg-wrap">
+      <img id="bg-img" alt="" />
+    </div>
+    <div id="bg-scrim"></div>
+  </div>
+
+  <div id="ambient-zoom-hud" aria-live="polite">
+    <span class="ambient-hud-badge" id="ambient-hud-scale">1.0x</span>
+    <span class="ambient-hud-tip" id="ambient-hud-tip">默认构图</span>
+    <button type="button" class="ambient-hud-btn" id="ambient-hud-reset">复位</button>
+  </div>
+
+  <div id="app-shell">
+    <div id="terminal-wrap"><div id="terminal"></div></div>
+    <div id="input-bar">
+      <input id="cmd-input" type="text" placeholder="在此输入中文/英文/语音，点发送..." autocomplete="off" />
+      <button id="btn-send-enter" class="send-btn">发送</button>
+      <button id="btn-send-only" class="key-btn">填入</button>
+    </div>
+    <div id="toolbar">
+      <a href="/" class="key-btn wp-trigger-btn" style="text-decoration:none;background:rgba(229,107,111,0.22);border-color:#e56b6f;color:#ffd8d6;">RP 界面</a>
+      <button id="btn-open-wp" class="key-btn wp-trigger-btn">壁纸</button>
+      <button class="key-btn" data-key="esc">Esc</button>
+      <button class="key-btn" data-key="tab">Tab</button>
+      <button class="key-btn" data-key="stab">Shift+Tab</button>
+      <button class="key-btn" data-key="up">↑</button>
+      <button class="key-btn" data-key="down">↓</button>
+      <button class="key-btn" data-key="ctrlc">Ctrl+C</button>
+      <button class="key-btn" data-key="ctrld">Ctrl+D</button>
+      <button class="key-btn" data-key="enter">回车</button>
+    </div>
+  </div>
+
+  <div id="wp-modal" aria-hidden="true">
+    <div id="wp-sheet">
+      <div class="wp-header">
+        <span class="wp-title">壁纸库</span>
+        <button id="btn-close-wp" class="wp-close-btn" aria-label="关闭">✕</button>
+      </div>
+      <div class="wp-body">
+        <div class="wp-actions">
+          <button id="btn-pick-wp" class="btn-primary">+ 上传壁纸</button>
+          <button id="btn-clear-wp" class="btn-secondary">关闭背景</button>
+          <input id="wp-file-input" type="file" accept="image/*" style="display:none" />
+        </div>
+
+        <div id="wp-upload-bar">
+          <span class="wp-label">为新壁纸命名（直接保存或修改名称）：</span>
+          <div class="wp-upload-row">
+            <input id="wp-upload-name" class="wp-text-input" type="text" maxlength="60" placeholder="输入壁纸名称" />
+            <button id="btn-confirm-upload" class="btn-primary">保存并应用</button>
+            <button id="btn-cancel-upload" class="btn-secondary">取消</button>
+          </div>
+        </div>
+
+        <div class="wp-settings-box">
+          <div class="wp-setting-row">
+            <span class="wp-label">屏幕适配</span>
+            <div class="wp-mode-group">
+              <button class="wp-mode-btn" data-mode="ambient">弥散自适应</button>
+              <button class="wp-mode-btn" data-mode="cover">智能铺满</button>
+              <button class="wp-mode-btn" data-mode="contain">完整显示</button>
+              <button class="wp-mode-btn" data-mode="fill">拉伸铺满</button>
+            </div>
+          </div>
+          <div class="wp-setting-row">
+            <span class="wp-label">遮罩暗度</span>
+            <div class="wp-slider-wrap">
+              <input id="wp-dim-slider" class="wp-slider" type="range" min="0" max="90" value="58" />
+              <span id="wp-dim-val" class="wp-slider-val">58%</span>
+            </div>
+          </div>
+
+          <div id="ambient-settings-panel">
+            <div class="wp-setting-row">
+              <span class="wp-label">垂直位置</span>
+              <div class="wp-slider-wrap">
+                <input id="wp-pos-y-slider" class="wp-slider" type="range" min="0" max="100" step="1" value="50" />
+                <span id="wp-pos-y-val" class="wp-slider-val">50%</span>
+              </div>
+              <div class="wp-preset-group">
+                <button type="button" class="wp-preset-btn" data-pos-y="15">偏上 15%</button>
+                <button type="button" class="wp-preset-btn" data-pos-y="50">居中 50%</button>
+                <button type="button" class="wp-preset-btn" data-pos-y="80">偏下 80%</button>
+              </div>
+            </div>
+            <div class="wp-setting-row">
+              <span class="wp-label">弥散模糊</span>
+              <div class="wp-slider-wrap">
+                <input id="wp-blur-slider" class="wp-slider" type="range" min="0" max="80" step="2" value="28" />
+                <span id="wp-blur-val" class="wp-slider-val">28px</span>
+              </div>
+            </div>
+            <div class="wp-setting-row">
+              <span class="wp-label">边缘羽化</span>
+              <div class="wp-slider-wrap">
+                <input id="wp-feather-slider" class="wp-slider" type="range" min="0" max="30" step="1" value="8" />
+                <span id="wp-feather-val" class="wp-slider-val">8%</span>
+              </div>
+            </div>
+            <div class="wp-ambient-tip">
+              <div>📱 <b>手机手势</b>：双指捏合缩放与拖动特写，期间自动淡化终端文字；放大后双击空白区或点复位还原。</div>
+              <div>🖥️ <b>电脑操作</b>：按住 Alt + 滚轮缩放 / 左键拖拽 / 双击复位，松开 Alt 立即恢复终端操作。</div>
+            </div>
+            <div class="wp-ambient-footer">
+              <button type="button" id="btn-reset-ambient" class="wp-mini-btn">恢复弥散默认</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="wp-status"></div>
+        <div id="wp-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/xterm.js"></script>
+  <script src="/static/xterm-addon-fit.js"></script>
+  <script>
+    const term = new Terminal({
+      allowTransparency: true,
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: 'Consolas, "Courier New", monospace',
+      theme: { background: 'rgba(0, 0, 0, 0)', foreground: '#e6edf3' }
+    });
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(document.getElementById('terminal'));
+    fitAddon.fit();
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+    function sendResize() {
+      fitAddon.fit();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      }
+    }
+
+    ws.onopen = () => {
+      sendResize();
+      term.focus();
+    };
+    ws.onmessage = (ev) => term.write(ev.data);
+    ws.onclose = () => term.write('\r\n\x1b[33m[连接已断开，刷新页面可重连]\x1b[0m\r\n');
+
+    term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', data }));
+      }
+    });
+
+    window.addEventListener('resize', sendResize);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', sendResize);
+    }
+
+    const keyMap = {
+      esc: '\x1b',
+      tab: '\t',
+      stab: '\x1b[Z',
+      up: '\x1b[A',
+      down: '\x1b[B',
+      ctrlc: '\x03',
+      ctrld: '\x04',
+      enter: '\r'
+    };
+
+    function sendInput(data) {
+      if (data && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', data }));
+      }
+    }
+
+    document.querySelectorAll('#toolbar .key-btn[data-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sendInput(keyMap[btn.getAttribute('data-key')]);
+      });
+    });
+
+    const cmdInput = document.getElementById('cmd-input');
+    function submitMobileInput(withEnter) {
+      const val = cmdInput.value;
+      if (!val && !withEnter) return;
+      sendInput(val);
+      if (withEnter) {
+        setTimeout(() => sendInput('\r'), 30);
+      }
+      cmdInput.value = '';
+    }
+
+    document.getElementById('btn-send-enter').addEventListener('click', () => submitMobileInput(true));
+    document.getElementById('btn-send-only').addEventListener('click', () => submitMobileInput(false));
+    cmdInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submitMobileInput(true);
+      }
+    });
+
+    /* ========= 壁纸库管理与弥散自适应逻辑 ========= */
+    const AMBIENT_DEFAULTS = {
+      dim: 0.58,
+      ambient_pos_y: 50,
+      ambient_blur: 28,
+      ambient_feather: 8,
+    };
+    let wpState = {
+      active_id: null,
+      dim: AMBIENT_DEFAULTS.dim,
+      fit_mode: 'ambient',
+      ambient_pos_y: AMBIENT_DEFAULTS.ambient_pos_y,
+      ambient_blur: AMBIENT_DEFAULTS.ambient_blur,
+      ambient_feather: AMBIENT_DEFAULTS.ambient_feather,
+      items: []
+    };
+    let pendingUploadFile = null;
+    let editingId = null;
+    let confirmDeleteId = null;
+    let confirmDeleteTimer = null;
+
+    // 弥散局部缩放与平移状态（仅当前会话有效，换壁纸/刷新自动复位）
+    const MIN_SCALE = 1.0;
+    const MAX_SCALE = 5.0;
+    let currentScale = 1.0;
+    let currentTranslateX = 0;
+    let currentTranslateY = 0;
+    let isAltPressed = false;
+    let isDragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let initialTranslateX = 0;
+    let initialTranslateY = 0;
+    let isTouchPinching = false;
+    let touchStartDistance = 0;
+    let touchStartScale = 1.0;
+    let touchStartCenterX = 0;
+    let touchStartCenterY = 0;
+    let lastTapTime = 0;
+    let hudHideTimer = null;
+    let lastRenderedUrl = '';
+    let lastRenderedMode = '';
+
+    const bgFgWrap = document.getElementById('bg-fg-wrap');
+    const bgImg = document.getElementById('bg-img');
+    const bgBlur = document.getElementById('bg-blur');
+    const ambientHud = document.getElementById('ambient-zoom-hud');
+    const ambientHudScale = document.getElementById('ambient-hud-scale');
+    const ambientHudTip = document.getElementById('ambient-hud-tip');
+    const ambientHudReset = document.getElementById('ambient-hud-reset');
+    const wpModal = document.getElementById('wp-modal');
+    const wpGrid = document.getElementById('wp-grid');
+    const wpStatus = document.getElementById('wp-status');
+    const wpDimSlider = document.getElementById('wp-dim-slider');
+    const wpDimVal = document.getElementById('wp-dim-val');
+    const ambientSettingsPanel = document.getElementById('ambient-settings-panel');
+    const wpPosYSlider = document.getElementById('wp-pos-y-slider');
+    const wpPosYVal = document.getElementById('wp-pos-y-val');
+    const wpBlurSlider = document.getElementById('wp-blur-slider');
+    const wpBlurVal = document.getElementById('wp-blur-val');
+    const wpFeatherSlider = document.getElementById('wp-feather-slider');
+    const wpFeatherVal = document.getElementById('wp-feather-val');
+    const wpFileInput = document.getElementById('wp-file-input');
+    const wpUploadBar = document.getElementById('wp-upload-bar');
+    const wpUploadName = document.getElementById('wp-upload-name');
+
+    function setStatus(msg, isError = false) {
+      wpStatus.textContent = msg || '';
+      wpStatus.classList.toggle('error', Boolean(isError));
+    }
+
+    function isAmbientActive() {
+      return wpState.fit_mode === 'ambient' && Boolean(wpState.active_id) && !wpModal.classList.contains('open');
+    }
+
+    function clampTranslate() {
+      if (currentScale <= 1.0) {
+        currentTranslateX = 0;
+        currentTranslateY = 0;
+        return;
+      }
+      const maxOffsetX = (window.innerWidth * (currentScale - 1)) / 2 + 80;
+      const maxOffsetY = (window.innerHeight * (currentScale - 1)) / 2 + 80;
+      currentTranslateX = Math.max(-maxOffsetX, Math.min(maxOffsetX, currentTranslateX));
+      currentTranslateY = Math.max(-maxOffsetY, Math.min(maxOffsetY, currentTranslateY));
+    }
+
+    function updateHudBadge() {
+      ambientHudScale.textContent = `${currentScale.toFixed(1)}x`;
+      ambientHudTip.textContent = currentScale > 1.01 ? '特写模式' : '默认构图';
+    }
+
+    function showHud(autoHide = true) {
+      if (!isAmbientActive()) return;
+      updateHudBadge();
+      ambientHud.classList.add('visible');
+      if (hudHideTimer) {
+        clearTimeout(hudHideTimer);
+        hudHideTimer = null;
+      }
+      if (autoHide) {
+        hudHideTimer = setTimeout(() => {
+          if (!isAltPressed && !isTouchPinching) {
+            ambientHud.classList.remove('visible');
+          }
+        }, 3000);
+      }
+    }
+
+    function hideHud() {
+      if (hudHideTimer) {
+        clearTimeout(hudHideTimer);
+        hudHideTimer = null;
+      }
+      ambientHud.classList.remove('visible');
+    }
+
+    function applyAmbientTransform(interactive = false) {
+      const root = document.documentElement;
+      root.style.setProperty('--ambient-scale', currentScale.toFixed(3));
+      root.style.setProperty('--ambient-tx', `${Math.round(currentTranslateX)}px`);
+      root.style.setProperty('--ambient-ty', `${Math.round(currentTranslateY)}px`);
+
+      bgFgWrap.classList.toggle('ambient-interactive', Boolean(interactive));
+      bgImg.classList.toggle('ambient-no-feather', currentScale > 1.15);
+      updateHudBadge();
+    }
+
+    function resetAmbientTransform(animate = true, showTip = false) {
+      currentScale = 1.0;
+      currentTranslateX = 0;
+      currentTranslateY = 0;
+      applyAmbientTransform(!animate);
+      if (showTip) {
+        showHud(true);
+      } else {
+        hideHud();
+      }
+    }
+
+    function zoomAtPoint(screenX, screenY, zoomFactor) {
+      const prevScale = currentScale;
+      const nextScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, currentScale * zoomFactor));
+      if (Math.abs(nextScale - prevScale) < 0.001) return;
+
+      const cx = window.innerWidth / 2;
+      const cy = window.innerHeight / 2;
+      const relX = screenX - cx - currentTranslateX;
+      const relY = screenY - cy - currentTranslateY;
+      const scaleRatio = nextScale / prevScale;
+
+      currentTranslateX = screenX - cx - relX * scaleRatio;
+      currentTranslateY = screenY - cy - relY * scaleRatio;
+      currentScale = nextScale;
+
+      clampTranslate();
+      applyAmbientTransform(true);
+      showHud(true);
+    }
+
+    function applyBackground(state) {
+      const dim = typeof state.dim === 'number' ? state.dim : AMBIENT_DEFAULTS.dim;
+      const fitMode = state.fit_mode || 'ambient';
+      const posY = typeof state.ambient_pos_y === 'number' ? state.ambient_pos_y : AMBIENT_DEFAULTS.ambient_pos_y;
+      const blur = typeof state.ambient_blur === 'number' ? state.ambient_blur : AMBIENT_DEFAULTS.ambient_blur;
+      const feather = typeof state.ambient_feather === 'number' ? state.ambient_feather : AMBIENT_DEFAULTS.ambient_feather;
+
+      const root = document.documentElement;
+      root.style.setProperty('--bg-dim', String(dim));
+      root.style.setProperty('--ambient-pos-y', `${posY}%`);
+      root.style.setProperty('--ambient-blur', `${blur}px`);
+      root.style.setProperty('--ambient-feather', `${feather}%`);
+
+      wpDimSlider.value = String(Math.round(dim * 100));
+      wpDimVal.textContent = `${Math.round(dim * 100)}%`;
+      wpPosYSlider.value = String(posY);
+      wpPosYVal.textContent = `${posY}%`;
+      wpBlurSlider.value = String(blur);
+      wpBlurVal.textContent = `${blur}px`;
+      wpFeatherSlider.value = String(feather);
+      wpFeatherVal.textContent = `${feather}%`;
+
+      const isAmbient = fitMode === 'ambient';
+      document.body.classList.toggle('mode-ambient', isAmbient);
+      ambientSettingsPanel.classList.toggle('visible', isAmbient);
+
+      document.querySelectorAll('.wp-mode-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-mode') === fitMode);
+      });
+
+      const activeItem = (state.items || []).find((it) => it.id === state.active_id);
+      if (activeItem) {
+        const urlChanged = lastRenderedUrl !== activeItem.url;
+        const modeChanged = lastRenderedMode !== fitMode;
+        if (bgImg.getAttribute('src') !== activeItem.url) {
+          bgImg.src = activeItem.url;
+          bgBlur.src = activeItem.url;
+        }
+        lastRenderedUrl = activeItem.url;
+        lastRenderedMode = fitMode;
+
+        if (isAmbient) {
+          bgImg.style.objectFit = '';
+          bgImg.style.display = 'block';
+          bgBlur.style.display = 'block';
+        } else {
+          bgImg.style.objectFit = fitMode;
+          bgImg.style.display = 'block';
+          bgBlur.style.display = fitMode === 'contain' ? 'block' : 'none';
+        }
+
+        if (urlChanged || modeChanged) {
+          resetAmbientTransform(false, false);
+        }
+      } else {
+        lastRenderedUrl = '';
+        lastRenderedMode = fitMode;
+        bgImg.removeAttribute('src');
+        bgBlur.removeAttribute('src');
+        bgImg.style.display = 'none';
+        bgBlur.style.display = 'none';
+        resetAmbientTransform(false, false);
+      }
+
+      if (!isAmbient) {
+        document.body.classList.remove('ambient-inspecting', 'ambient-alt-active', 'ambient-dragging');
+        hideHud();
+      }
+    }
+
+    function renderGrid() {
+      wpGrid.innerHTML = '';
+      const items = wpState.items || [];
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'wp-empty';
+        empty.textContent = '壁纸库暂无壁纸，点击上方“+ 上传壁纸”即可保存并设为背景。';
+        wpGrid.appendChild(empty);
+        return;
+      }
+
+      items.forEach((item) => {
+        const isActive = item.id === wpState.active_id;
+        const card = document.createElement('div');
+        card.className = 'wp-card' + (isActive ? ' active' : '');
+
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'wp-thumb-wrap';
+        thumbWrap.addEventListener('click', () => activateWallpaper(item.id));
+
+        const thumb = document.createElement('img');
+        thumb.className = 'wp-thumb';
+        thumb.src = item.url;
+        thumb.alt = item.name;
+        thumbWrap.appendChild(thumb);
+
+        if (isActive) {
+          const badge = document.createElement('span');
+          badge.className = 'wp-badge';
+          badge.textContent = '使用中';
+          thumbWrap.appendChild(badge);
+        }
+        card.appendChild(thumbWrap);
+
+        const body = document.createElement('div');
+        body.className = 'wp-card-body';
+
+        if (editingId === item.id) {
+          const renameBox = document.createElement('div');
+          renameBox.className = 'wp-rename-box';
+
+          const renameInput = document.createElement('input');
+          renameInput.type = 'text';
+          renameInput.maxLength = 60;
+          renameInput.value = item.name;
+
+          const btnRow = document.createElement('div');
+          btnRow.className = 'wp-rename-btns';
+
+          const saveBtn = document.createElement('button');
+          saveBtn.className = 'btn-primary';
+          saveBtn.textContent = '保存';
+          saveBtn.addEventListener('click', () => submitRename(item.id, renameInput.value));
+
+          const cancelBtn = document.createElement('button');
+          cancelBtn.className = 'btn-secondary';
+          cancelBtn.textContent = '取消';
+          cancelBtn.addEventListener('click', () => {
+            editingId = null;
+            renderGrid();
+          });
+
+          renameInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.isComposing) {
+              e.preventDefault();
+              submitRename(item.id, renameInput.value);
+            }
+          });
+
+          btnRow.appendChild(saveBtn);
+          btnRow.appendChild(cancelBtn);
+          renameBox.appendChild(renameInput);
+          renameBox.appendChild(btnRow);
+          body.appendChild(renameBox);
+          setTimeout(() => renameInput.focus(), 20);
+        } else {
+          const nameEl = document.createElement('div');
+          nameEl.className = 'wp-card-name';
+          nameEl.title = item.name;
+          nameEl.textContent = item.name;
+          body.appendChild(nameEl);
+
+          const actions = document.createElement('div');
+          actions.className = 'wp-card-actions';
+
+          const renameBtn = document.createElement('button');
+          renameBtn.className = 'btn-secondary';
+          renameBtn.textContent = '改名';
+          renameBtn.addEventListener('click', () => {
+            confirmDeleteId = null;
+            editingId = item.id;
+            renderGrid();
+          });
+
+          const isConfirming = confirmDeleteId === item.id;
+          const delBtn = document.createElement('button');
+          delBtn.className = 'btn-secondary btn-danger' + (isConfirming ? ' confirming' : '');
+          delBtn.textContent = isConfirming ? '确认删除?' : '删除';
+          delBtn.addEventListener('click', () => handleDeleteClick(item.id));
+
+          actions.appendChild(renameBtn);
+          actions.appendChild(delBtn);
+          body.appendChild(actions);
+        }
+
+        card.appendChild(body);
+        wpGrid.appendChild(card);
+      });
+    }
+
+    function updateState(newState) {
+      wpState = newState;
+      applyBackground(wpState);
+      renderGrid();
+    }
+
+    async function fetchWallpapers() {
+      try {
+        const res = await fetch('/api/wallpapers');
+        if (!res.ok) throw new Error('读取壁纸库失败');
+        const data = await res.json();
+        updateState(data);
+      } catch (err) {
+        setStatus(err.message || '加载壁纸库失败', true);
+      }
+    }
+
+    async function updateSettings(patch) {
+      try {
+        const res = await fetch('/api/wallpaper/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '更新设置失败');
+        updateState(data);
+      } catch (err) {
+        setStatus(err.message || '更新设置失败', true);
+      }
+    }
+
+    function activateWallpaper(id) {
+      setStatus('');
+      updateSettings({ active_id: id });
+    }
+
+    async function submitRename(id, rawName) {
+      const name = (rawName || '').trim();
+      if (!name) {
+        setStatus('壁纸名称不能为空', true);
+        return;
+      }
+      try {
+        const res = await fetch(`/api/wallpapers/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '改名失败');
+        editingId = null;
+        setStatus('已重命名');
+        updateState(data);
+      } catch (err) {
+        setStatus(err.message || '改名失败', true);
+      }
+    }
+
+    async function handleDeleteClick(id) {
+      if (confirmDeleteId !== id) {
+        confirmDeleteId = id;
+        clearTimeout(confirmDeleteTimer);
+        confirmDeleteTimer = setTimeout(() => {
+          if (confirmDeleteId === id) {
+            confirmDeleteId = null;
+            renderGrid();
+          }
+        }, 3000);
+        renderGrid();
+        return;
+      }
+
+      clearTimeout(confirmDeleteTimer);
+      confirmDeleteId = null;
+      try {
+        const res = await fetch(`/api/wallpapers/${encodeURIComponent(id)}`, {
+          method: 'DELETE'
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '删除失败');
+        setStatus('壁纸已删除');
+        updateState(data);
+      } catch (err) {
+        setStatus(err.message || '删除失败', true);
+      }
+    }
+
+    function resetPendingUpload() {
+      pendingUploadFile = null;
+      wpFileInput.value = '';
+      wpUploadName.value = '';
+      wpUploadBar.classList.remove('visible');
+    }
+
+    async function submitUpload() {
+      if (!pendingUploadFile) return;
+      const form = new FormData();
+      form.append('file', pendingUploadFile);
+      form.append('name', wpUploadName.value.trim());
+      form.append('activate', '1');
+
+      setStatus('正在上传壁纸...');
+      try {
+        const res = await fetch('/api/wallpapers', { method: 'POST', body: form });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '上传失败');
+        resetPendingUpload();
+        setStatus('壁纸已保存并设为当前背景');
+        updateState(data.state);
+      } catch (err) {
+        setStatus(err.message || '上传失败', true);
+      }
+    }
+
+    document.getElementById('btn-open-wp').addEventListener('click', () => {
+      wpModal.classList.add('open');
+      wpModal.setAttribute('aria-hidden', 'false');
+      setStatus('');
+      fetchWallpapers();
+    });
+
+    function closeWpModal() {
+      wpModal.classList.remove('open');
+      wpModal.setAttribute('aria-hidden', 'true');
+      editingId = null;
+      confirmDeleteId = null;
+      resetPendingUpload();
+    }
+
+    document.getElementById('btn-close-wp').addEventListener('click', closeWpModal);
+    wpModal.addEventListener('click', (e) => {
+      if (e.target === wpModal) closeWpModal();
+    });
+
+    document.getElementById('btn-pick-wp').addEventListener('click', () => {
+      setStatus('');
+      wpFileInput.click();
+    });
+
+    wpFileInput.addEventListener('change', () => {
+      const file = wpFileInput.files && wpFileInput.files[0];
+      if (!file) return;
+      pendingUploadFile = file;
+      const stem = file.name.replace(/\.[^.]+$/, '') || '未命名壁纸';
+      wpUploadName.value = stem.slice(0, 60);
+      wpUploadBar.classList.add('visible');
+      setTimeout(() => wpUploadName.focus(), 20);
+    });
+
+    document.getElementById('btn-confirm-upload').addEventListener('click', submitUpload);
+    document.getElementById('btn-cancel-upload').addEventListener('click', resetPendingUpload);
+    wpUploadName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submitUpload();
+      }
+    });
+
+    document.getElementById('btn-clear-wp').addEventListener('click', () => {
+      setStatus('已关闭背景图');
+      updateSettings({ active_id: null });
+    });
+
+    document.querySelectorAll('.wp-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-mode');
+        setStatus('');
+        updateSettings({ fit_mode: mode });
+      });
+    });
+
+    wpDimSlider.addEventListener('input', () => {
+      const pct = Number(wpDimSlider.value);
+      const dim = pct / 100;
+      wpDimVal.textContent = `${pct}%`;
+      document.documentElement.style.setProperty('--bg-dim', String(dim));
+    });
+    wpDimSlider.addEventListener('change', () => {
+      const dim = Number(wpDimSlider.value) / 100;
+      updateSettings({ dim });
+    });
+
+    wpPosYSlider.addEventListener('input', () => {
+      const val = Number(wpPosYSlider.value);
+      wpPosYVal.textContent = `${val}%`;
+      document.documentElement.style.setProperty('--ambient-pos-y', `${val}%`);
+    });
+    wpPosYSlider.addEventListener('change', () => {
+      updateSettings({ ambient_pos_y: Number(wpPosYSlider.value) });
+    });
+
+    document.querySelectorAll('.wp-preset-btn[data-pos-y]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = Number(btn.getAttribute('data-pos-y'));
+        wpPosYSlider.value = String(val);
+        wpPosYVal.textContent = `${val}%`;
+        document.documentElement.style.setProperty('--ambient-pos-y', `${val}%`);
+        updateSettings({ ambient_pos_y: val });
+      });
+    });
+
+    wpBlurSlider.addEventListener('input', () => {
+      const val = Number(wpBlurSlider.value);
+      wpBlurVal.textContent = `${val}px`;
+      document.documentElement.style.setProperty('--ambient-blur', `${val}px`);
+    });
+    wpBlurSlider.addEventListener('change', () => {
+      updateSettings({ ambient_blur: Number(wpBlurSlider.value) });
+    });
+
+    wpFeatherSlider.addEventListener('input', () => {
+      const val = Number(wpFeatherSlider.value);
+      wpFeatherVal.textContent = `${val}%`;
+      document.documentElement.style.setProperty('--ambient-feather', `${val}%`);
+    });
+    wpFeatherSlider.addEventListener('change', () => {
+      updateSettings({ ambient_feather: Number(wpFeatherSlider.value) });
+    });
+
+    document.getElementById('btn-reset-ambient').addEventListener('click', () => {
+      resetAmbientTransform(true, false);
+      updateSettings({
+        dim: AMBIENT_DEFAULTS.dim,
+        ambient_pos_y: AMBIENT_DEFAULTS.ambient_pos_y,
+        ambient_blur: AMBIENT_DEFAULTS.ambient_blur,
+        ambient_feather: AMBIENT_DEFAULTS.ambient_feather,
+      });
+      setStatus('已恢复弥散默认参数');
+    });
+
+    /* ========= 双端无干扰局部缩放与平移手势 ========= */
+    ambientHudReset.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resetAmbientTransform(true, true);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Alt' && !isAltPressed && isAmbientActive()) {
+        isAltPressed = true;
+        document.body.classList.add('ambient-alt-active');
+        showHud(false);
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.key === 'Alt') {
+        isAltPressed = false;
+        if (isDragging) {
+          isDragging = false;
+          document.body.classList.remove('ambient-dragging');
+        }
+        document.body.classList.remove('ambient-alt-active', 'ambient-inspecting');
+        applyAmbientTransform(false);
+        if (currentScale > 1.01) showHud(true);
+        else hideHud();
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      if (isAltPressed || isDragging) {
+        isAltPressed = false;
+        isDragging = false;
+        document.body.classList.remove('ambient-alt-active', 'ambient-dragging', 'ambient-inspecting');
+        applyAmbientTransform(false);
+      }
+    });
+
+    window.addEventListener('wheel', (e) => {
+      if (!isAltPressed || !isAmbientActive()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const zoomFactor = e.deltaY < 0 ? 1.12 : 0.88;
+      zoomAtPoint(e.clientX, e.clientY, zoomFactor);
+    }, { passive: false, capture: true });
+
+    window.addEventListener('mousedown', (e) => {
+      if (!isAltPressed || !isAmbientActive() || e.button !== 0) return;
+
+      const now = Date.now();
+      if (now - lastTapTime < 320) {
+        e.preventDefault();
+        e.stopPropagation();
+        resetAmbientTransform(true, true);
+        lastTapTime = 0;
+        return;
+      }
+      lastTapTime = now;
+
+      isDragging = true;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      initialTranslateX = currentTranslateX;
+      initialTranslateY = currentTranslateY;
+
+      document.body.classList.add('ambient-dragging', 'ambient-inspecting');
+      applyAmbientTransform(true);
+      e.preventDefault();
+      e.stopPropagation();
+    }, { capture: true });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!isDragging || !isAltPressed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      currentTranslateX = initialTranslateX + (e.clientX - dragStartX);
+      currentTranslateY = initialTranslateY + (e.clientY - dragStartY);
+      clampTranslate();
+      applyAmbientTransform(true);
+    }, { capture: true });
+
+    window.addEventListener('mouseup', () => {
+      if (isDragging) {
+        isDragging = false;
+        document.body.classList.remove('ambient-dragging', 'ambient-inspecting');
+        applyAmbientTransform(false);
+        showHud(true);
+      }
+    }, { capture: true });
+
+    function getTouchDistance(t1, t2) {
+      return Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+    }
+
+    function getTouchCenter(t1, t2) {
+      return {
+        x: (t1.clientX + t2.clientX) / 2,
+        y: (t1.clientY + t2.clientY) / 2,
+      };
+    }
+
+    window.addEventListener('touchstart', (e) => {
+      if (!isAmbientActive()) return;
+
+      if (e.touches.length === 2) {
+        isTouchPinching = true;
+        touchStartDistance = getTouchDistance(e.touches[0], e.touches[1]);
+        touchStartScale = currentScale;
+        const center = getTouchCenter(e.touches[0], e.touches[1]);
+        touchStartCenterX = center.x;
+        touchStartCenterY = center.y;
+        initialTranslateX = currentTranslateX;
+        initialTranslateY = currentTranslateY;
+
+        document.body.classList.add('ambient-inspecting');
+        applyAmbientTransform(true);
+        showHud(false);
+      } else if (e.touches.length === 1) {
+        const target = e.target;
+        const hitControl = target && target.closest && target.closest('button, input, textarea, #input-bar, #toolbar, #ambient-zoom-hud');
+        if (!hitControl) {
+          const now = Date.now();
+          if (now - lastTapTime < 320 && currentScale > 1.05) {
+            resetAmbientTransform(true, true);
+            lastTapTime = 0;
+            return;
+          }
+          lastTapTime = now;
+        }
+      }
+    }, { passive: true });
+
+    window.addEventListener('touchmove', (e) => {
+      if (!isTouchPinching || e.touches.length !== 2 || !isAmbientActive()) return;
+      if (e.cancelable) e.preventDefault();
+
+      const newDist = getTouchDistance(e.touches[0], e.touches[1]);
+      const newCenter = getTouchCenter(e.touches[0], e.touches[1]);
+      if (touchStartDistance > 0) {
+        const scaleRatio = newDist / touchStartDistance;
+        currentScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, touchStartScale * scaleRatio));
+        currentTranslateX = initialTranslateX + (newCenter.x - touchStartCenterX);
+        currentTranslateY = initialTranslateY + (newCenter.y - touchStartCenterY);
+        clampTranslate();
+        applyAmbientTransform(true);
+        updateHudBadge();
+      }
+    }, { passive: false });
+
+    window.addEventListener('touchend', (e) => {
+      if (isTouchPinching && e.touches.length < 2) {
+        isTouchPinching = false;
+        document.body.classList.remove('ambient-inspecting');
+        applyAmbientTransform(false);
+        showHud(true);
+      }
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+      if (wpState.fit_mode === 'ambient' && currentScale > 1.0) {
+        clampTranslate();
+        applyAmbientTransform(false);
+      }
+    });
+
+    fetchWallpapers();
+  </script>
+</body>
+</html>

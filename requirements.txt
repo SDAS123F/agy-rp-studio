@@ -1,0 +1,3 @@
+aiohttp>=3.9.0
+# Optional (Windows only, enables the built-in /terminal web shell):
+# pywinpty>=2.0.12
