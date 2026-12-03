@@ -73,7 +73,7 @@
 ### 第二步：获取代码并安装依赖
 
 ```bash
-git clone https://github.com/<你的用户名>/agy-rp-studio.git
+git clone https://github.com/SDAS123F/agy-rp-studio.git
 cd agy-rp-studio
 pip install -r requirements.txt
 ```
